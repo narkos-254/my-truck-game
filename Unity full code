@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Kenya Truck Sim</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; user-select:none; -webkit-user-select:none; }
+  html,body { width:100%; height:100%; overflow:hidden; background:#111; font-family:-apple-system,sans-serif; }
+  #game { position:relative; width:100vw; height:100vh; touch-action:none; }
+  canvas { display:block; width:100%; height:100%; background:#3a5f3a; }
+  .hud { position:absolute; color:#fff; font-size:14px; text-shadow:1px 1px 2px #000; padding:6px; }
+  #topbar { top:0; left:0; right:0; background:rgba(0,0,0,0.4); display:flex; justify-content:space-between; }
+  #cash { color:#ffd700; font-weight:bold; }
+  #cargo { font-size:12px; }
+  #surface { font-size:12px; }
+  #speedbox { bottom:120px; left:20px; font-size:28px; font-weight:bold; }
+  #fuelbar { position:absolute; bottom:95px; left:20px; width:120px; height:10px; background:#333; border:1px solid #666; border-radius:5px; overflow:hidden; }
+  #fuelfill { width:100%; height:100%; background:#4caf50; transition:width 0.2s; }
+  #wheel { position:absolute; bottom:20px; left:20px; width:90px; height:90px; border-radius:50%; background:rgba(50,50,50,0.7); border:3px solid #888; display:flex; align-items:center; justify-content:center; color:#ccc; font-size:11px; touch-action:none; }
+  #gas { position:absolute; bottom:70px; right:20px; width:80px; height:60px; background:rgba(76,175,80,0.8); border-radius:12px; color:#fff; font-weight:bold; font-size:16px; display:flex; align-items:center; justify-content:center; border:2px solid #2e7d32; }
+  #brake { position:absolute; bottom:20px; right:20px; width:80px; height:45px; background:rgba(244,67,54,0.8); border-radius:12px; color:#fff; font-weight:bold; font-size:14px; display:flex; align-items:center; justify-content:center; border:2px solid #c62828; }
+  .pressed { filter:brightness(1.5); }
+  #weatherbtn { position:absolute; top:60px; right:10px; background:rgba(0,0,0,0.5); color:#fff; padding:6px 10px; border-radius:6px; font-size:12px; border:1px solid #666; }
+</style>
+</head>
+<body>
+<div id="game">
+  <canvas id="cv"></canvas>
+  <div class="hud" id="topbar">
+    <div><span id="cash">KES 0</span></div>
+    <div id="cargo">Cargo: none</div>
+    <div id="surface">Tarmac</div>
+  </div>
+  <div class="hud" id="speedbox">0 km/h</div>
+  <div id="fuelbar"><div id="fuelfill"></div></div>
+  <div id="wheel">STEER</div>
+  <div id="gas">GAS</div>
+  <div id="brake">BRAKE</div>
+  <div id="weatherbtn">⛅ Clear</div>
+</div>
+
+<script>
+// ============ CONFIG ============
+const canvas = document.getElementById('cv');
+const ctx = canvas.getContext('2d');
+let W, H;
+
+function resize() {
+  W = canvas.width = window.innerWidth * devicePixelRatio;
+  H = canvas.height = window.innerHeight * devicePixelRatio;
+  canvas.style.width = window.innerWidth + 'px';
+  canvas.style.height = window.innerHeight + 'px';
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ============ KENYAN ROUTE (world coords, 1 unit ≈ 1 km) ============
+const towns = [
+  { name:"Nairobi", x:0,   y:0,    type:"tarmac" },
+  { name:"Naivasha",x:50,  y:80,   type:"tarmac" },
+  { name:"Nakuru",  x:80,  y:170,  type:"tarmac" },
+  { name:"Eldoret", x:30,  y:260,  type:"murram" },
+  { name:"Kisumu",  x:-60, y:280,  type:"tarmac" },
+  { name:"Kericho", x:-20, y:200,  type:"murram" },
+  { name:"Nyeri",   x:120, y:60,   type:"murram" },
+  { name:"Mombasa", x:200, y:-50,  type:"tarmac" }
+];
+
+const routes = [
+  [0,1],[1,2],[2,3],[3,4],[2,5],[0,6],[0,7] // town index pairs
+];
+
+// ============ SURFACES ============
+const surfaces = {
+  tarmac: { dryGrip:1.0,  wetGrip:0.75, roll:0.01, color:"#555" },
+  murram: { dryGrip:0.80, wetGrip:0.45, roll:0.05, color:"#8b5a3c" },
+  dirt:   { dryGrip:0.70, wetGrip:0.35, roll:0.06, color:"#7a6a4a" },
+  mud:    { dryGrip:0.45, wetGrip:0.20, roll:0.15, color:"#4a3820" }
+};
+
+// ============ STATE ============
+let truck = {
+  x: towns[0].x, y: towns[0].y,
+  angle: 0,
+  speed: 0,       // km/h equivalent
+  steer: 0,
+  throttle: 0,
+  brake: 0
+};
+
+let fuel = 100;
+let cash = 0;
+let deliveries = 0;
+let currentCargo = null;
+let currentMission = null;
+let missionIndex = 0;
+let currentSurface = "tarmac";
+let weather = { name:"Clear", rain:false, grip:1.0, intensity:0 };
+
+// camera follows truck
+let camX = 0, camY = 0;
+
+// ============ WEATHER SYSTEM ============
+const weatherPresets = [
+  { name:"Clear",      rain:false, grip:1.0,  intensity:0   },
+  { name:"Overcast",   rain:false, grip:0.95, intensity:0   },
+  { name:"Light Rain", rain:true,  grip:0.7,  intensity:0.4 },
+  { name:"Heavy Rain", rain:true,  grip:0.5,  intensity:1.0 },
+  { name:"Fog",        rain:false, grip:0.85, intensity:0   }
+];
+
+let weatherIndex = 0;
+let weatherTimer = 0;
+let weatherTransition = 1.0;
+
+function setWeather(idx) {
+  weatherIndex = idx;
+  weather = { ...weatherPresets[idx] };
+  document.getElementById('weatherbtn').textContent =
+    (weather.rain ? "🌧 " : weather.name === "Fog" ? "🌫 " : "⛅ ") + weather.name;
+}
+
+function tickWeather(dt) {
+  weatherTimer += dt;
+  if (weatherTimer > 90) { // change every 90s
+    weatherTimer = 0;
+    setWeather((weatherIndex + 1) % weatherPresets.length);
+  }
+}
+
+document.getElementById('weatherbtn').onclick = () => {
+  setWeather((weatherIndex + 1) % weatherPresets.length);
+};
+
+// ============ INPUT ============
+const wheel = document.getElementById('wheel');
+const gasBtn = document.getElementById('gas');
+const brakeBtn = document.getElementById('brake');
+
+let wheelStartX = null;
+let wheelAngle = 0;
+
+wheel.addEventListener('touchstart', e => {
+  e.preventDefault();
+  wheelStartX = e.touches[0].clientX;
+  wheel.classList.add('pressed');
+});
+wheel.addEventListener('touchmove', e => {
+  e.preventDefault();
+  if (wheelStartX === null) return;
+  const dx = e.touches[0].clientX - wheelStartX;
+  wheelAngle = Math.max(-1, Math.min(1, dx / 60));
+  truck.steer = wheelAngle;
+  wheel.style.transform = `rotate(${wheelAngle * 90}deg)`;
+});
+wheel.addEventListener('touchend', e => {
+  e.preventDefault();
+  wheelStartX = null;
+  wheelAngle = 0;
+  truck.steer = 0;
+  wheel.classList.remove('pressed');
+  wheel.style.transform = 'rotate(0deg)';
+});
+
+gasBtn.addEventListener('touchstart', e => { e.preventDefault(); truck.throttle = 1; gasBtn.classList.add('pressed'); });
+gasBtn.addEventListener('touchend',   e => { e.preventDefault(); truck.throttle = 0; gasBtn.classList.remove('pressed'); });
+brakeBtn.addEventListener('touchstart', e => { e.preventDefault(); truck.brake = 1; brakeBtn.classList.add('pressed'); });
+brakeBtn.addEventListener('touchend',   e => { e.preventDefault(); truck.brake = 0; brakeBtn.classList.remove('pressed'); });
+
+// keyboard fallback
+document.addEventListener('keydown', e => {
+  if (e.key === 'ArrowUp' || e.key === 'w') truck.throttle = 1;
+  if (e.key === 'ArrowDown' || e.key === 's') truck.brake = 1;
+  if (e.key === 'ArrowLeft' || e.key === 'a') truck.steer = -1;
+  if (e.key === 'ArrowRight'|| e.key === 'd') truck.steer = 1;
+});
+document.addEventListener('keyup', e => {
+  if (e.key === 'ArrowUp' || e.key === 'w') truck.throttle = 0;
+  if (e.key === 'ArrowDown' || e.key === 's') truck.brake = 0;
+  if (e.key === 'ArrowLeft' || e.key === 'a') truck.steer = 0;
+  if (e.key === 'ArrowRight'|| e.key === 'd') truck.steer = 0;
+});
+
+// ============ SURFACE DETECTION ============
+function getSurfaceAt(x, y) {
+  // nearest route → its town pair type
+  let bestDist = 1e9;
+  let bestType = "tarmac";
+  for (const [a, b] of routes) {
+    const ta = towns[a], tb = towns[b];
+    const d = distToSegment(x, y, ta.x, ta.y, tb.x, tb.y);
+    if (d < bestDist) {
+      bestDist = d;
+      // murram if either endpoint is murram
+      bestType = (ta.type === "murram" || tb.type === "murram") ? "murram" : "tarmac";
+    }
+  }
+  // if very close to a town, that town's type wins
+  for (const t of towns) {
+    if (Math.hypot(x - t.x, y - t.y) < 5) return t.type;
+  }
+  return bestDist < 8 ? bestType : "dirt";
+}
+
+function distToSegment(px, py, x1, y1, x2, y2) {
+  const dx = x2 - x1, dy = y2 - y1;
+  const len2 = dx*dx + dy*dy;
+  if (len2 === 0) return Math.hypot(px - x1, py - y1);
+  let t = ((px - x1) * dx + (py - y1) * dy) / len2;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(px - (x1 + t*dx), py - (y1 + t*dy));
+}
+
+// ============ PHYSICS ============
+function tickPhysics(dt) {
+  const surf = surfaces[currentSurface];
+  const isWet = weather.rain;
+  const baseGrip = isWet ? surf.wetGrip : surf.dryGrip;
+  const grip = Math.max(0.15, baseGrip * weather.grip);
+
+  // throttle / brake
+  const accel = truck.throttle * 30 * grip;      // km/h per second
+  const decel = truck.brake * 50 + surf.roll * 30;
+
+  if (truck.throttle > 0) truck.speed += accel * dt;
+  truck.speed -= decel * dt * (truck.speed > 0 ? 1 : 0);
+  truck.speed = Math.max(0, Math.min(90, truck.speed));
+
+  // steering — sharper at low speed, less grip = wider turn
+  const steerFactor = grip * Math.min(1, truck.speed / 20);
+  truck.angle += truck.steer * steerFactor * 1.5 * dt;
+
+  // move
+  const rad = truck.angle;
+  const speedUnits = truck.speed / 60; // world units per second
+  truck.x += Math.sin(rad) * speedUnits * dt * 3;
+  truck.y -= Math.cos(rad) * speedUnits * dt * 3;
+
+  // fuel
+  fuel -= truck.throttle * 0.3 * dt;
+  if (fuel < 0) { fuel = 0; truck.throttle = 0; }
+
+  // surface
+  currentSurface = getSurfaceAt(truck.x, truck.y);
+
+  // camera
+  camX = truck.x;
+  camY = truck.y;
+}
+
+// ============ CARGO / MISSIONS ============
+const cargoTypes = [
+  "Maize (Nairobi→Nakuru)",
+  "Tea Leaves (Kericho)",
+  "Cement (Athi River)",
+  "Fish (Kisumu)",
+  "Flowers (Naivasha)"
+];
+
+function spawnMission() {
+  if (missionIndex >= routes.length) return;
+  const [fromIdx, toIdx] = routes[missionIndex];
+  currentMission = {
+    from: towns[fromIdx],
+    to: towns[toIdx],
+    cargo: cargoTypes[missionIndex % cargoTypes.length],
+    reward: 500 + missionIndex * 250,
+    pickedUp: false
+  };
+  missionIndex++;
+}
+
+function checkMission() {
+  if (!currentMission) return;
+  const m = currentMission;
+  const distToFrom = Math.hypot(truck.x - m.from.x, truck.y - m.from.y);
+  const distToTo   = Math.hypot(truck.x - m.to.x,   truck.y - m.to.y);
+
+  if (!m.pickedUp && distToFrom < 5) {
+    m.pickedUp = true;
+    currentCargo = m.cargo;
+    document.getElementById('cargo').textContent = "Cargo: " + m.cargo;
+  }
+  if (m.pickedUp && distToTo < 5) {
+    cash += m.reward;
+    deliveries++;
+    currentCargo = null;
+    document.getElementById('cargo').textContent = "Cargo: none";
+    document.getElementById('cash').textContent = "KES " + cash;
+    currentMission = null;
+    spawnMission();
+  }
+}
+
+// ============ RENDER ============
+function worldToScreen(x, y) {
+  const scale = 8; // pixels per km
+  const sx = (x - camX) * scale + window.innerWidth / 2;
+  const sy = (y - camY) * scale + window.innerHeight / 2;
+  return [sx, sy];
+}
+
+function render() {
+  ctx.save();
+  ctx.scale(devicePixelRatio, devicePixelRatio);
+  const w = window.innerWidth, h = window.innerHeight;
+
+  // background = terrain
+  ctx.fillStyle = weather.rain ? "#2a4a2a" : "#3a5f3a";
+  ctx.fillRect(0, 0, w, h);
+
+  // draw routes
+  for (const [a, b] of routes) {
+    const ta = towns[a], tb = towns[b];
+    const [sx1, sy1] = worldToScreen(ta.x, ta.y);
+    const [sx2, sy2] = worldToScreen(tb.x, tb.y);
+    const type = (ta.type === "murram" || tb.type === "murram") ? "murram" : "tarmac";
+    const color = surfaces[type].color;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 10;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(sx1, sy1);
+    ctx.lineTo(sx2, sy2);
+    ctx.stroke();
+    ctx.strokeStyle = "rgba(255,255,255,0.3)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([5,5]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // draw towns
+  for (const t of towns) {
+    const [sx, sy] = worldToScreen(t.x, t.y);
+    ctx.fillStyle = "#fff";
+    ctx.beginPath();
+    ctx.arc(sx, sy, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.font = "11px sans-serif";
+    ctx.fillStyle = "#fff";
+    ctx.textAlign = "center";
+    ctx.fillText(t.name, sx, sy - 8);
+  }
+
+  // draw mission markers
+  if (currentMission) {
+    const m = currentMission;
+    const target = m.pickedUp ? m.to : m.from;
+    const [sx, sy] = worldToScreen(target.x, target.y);
+    ctx.fillStyle = m.pickedUp ? "#4caf50" : "#ffc107";
+    ctx.beginPath();
+    ctx.arc(sx, sy, 8 + Math.sin(Date.now()/300)*2, 0, Math.PI*2);
+    ctx.fill();
+  }
+
+  // rain
+  if (weather.rain) {
+    ctx.strokeStyle = "rgba(180,200,255,0.5)";
+    ctx.lineWidth = 1;
+    for (let i = 0; i < 60 * weather.intensity; i++) {
+      const rx = Math.random() * w;
+      const ry = Math.random() * h;
+      ctx.beginPath();
+      ctx.moveTo(rx, ry);
+      ctx.lineTo(rx - 2, ry + 8);
+      ctx.stroke();
+    }
+  }
+
+  // draw truck
+  const [tx, ty] = worldToScreen(truck.x, truck.y);
+  ctx.save();
+  ctx.translate(tx, ty);
+  ctx.rotate(truck.angle);
+  // body
+  ctx.fillStyle = "#d32f2f";
+  ctx.fillRect(-8, -12, 16, 24);
+  // cab
+  ctx.fillStyle = "#b71c1c";
+  ctx.fillRect(-6, -10, 12, 8);
+  // direction triangle
+  ctx.fillStyle = "#fff";
+  ctx.beginPath();
+  ctx.moveTo(0, -14);
+  ctx.lineTo(-3, -10);
+  ctx.lineTo(3, -10);
+  ctx.fill();
+  ctx.restore();
+
+  ctx.restore();
+}
+
+// ============ UI UPDATE ============
+function updateUI() {
+  document.getElementById('speedbox').textContent = Math.round(truck.speed) + " km/h";
+  document.getElementById('fuelfill').style.width = fuel + "%";
+  document.getElementById('fuelfill').style.background =
+    fuel < 20 ? "#f44336" : fuel < 50 ? "#ff9800" : "#4caf50";
+  document.getElementById('cash').textContent = "KES " + cash;
+  document.getElementById('surface').textContent =
+    currentSurface.charAt(0).toUpperCase() + currentSurface.slice(1) +
+    (weather.rain ? " (wet)" : "");
+}
+
+// ============ MAIN LOOP ============
+let lastT = 0;
+function loop(t) {
+  const dt = Math.min((t - lastT) / 1000, 0.05);
+  lastT = t;
+
+  tickPhysics(dt);
+  tickWeather(dt);
+  checkMission();
+  render();
+  updateUI();
+
+  requestAnimationFrame(loop);
+}
+
+// ============ INIT ============
+setWeather(0);
+spawnMission();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
